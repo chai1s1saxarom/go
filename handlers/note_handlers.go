@@ -8,37 +8,27 @@ import (
     "strconv"
     "strings"
     "context"
+
     "github.com/google/uuid"
 
     "notesapi/models"
     "notesapi/repository"
+    "notesapi/response"
+    "notesapi/middleware" // добавлен импорт
 )
 
-// Контекстный ключ для request_id
+// Контекстные ключи для request_id (локальный, не экспортируется)
 type contextKey string
-
 const requestIDKey contextKey = "request_id"
 
-// Error envelope
-type errorEnvelope struct {
-    Error struct {
-        Code      string `json:"code"`
-        Message   string `json:"message"`
-        RequestID string `json:"request_id"`
-    } `json:"error"`
-}
-
-func newErrorEnvelope(code, message, requestID string) errorEnvelope {
-    return errorEnvelope{
-        Error: struct {
-            Code      string `json:"code"`
-            Message   string `json:"message"`
-            RequestID string `json:"request_id"`
-        }{Code: code, Message: message, RequestID: requestID},
-    }
-}
-
 // Вспомогательные функции
+func getRequestID(r *http.Request) string {
+    if id, ok := r.Context().Value(requestIDKey).(string); ok {
+        return id
+    }
+    return "unknown"
+}
+
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
     w.Header().Set("Content-Type", "application/json")
     w.WriteHeader(status)
@@ -47,29 +37,28 @@ func writeJSON(w http.ResponseWriter, status int, data interface{}) {
     }
 }
 
-func writeError(w http.ResponseWriter, status int, code, message string, r *http.Request) {
-    reqID := getRequestID(r)
-    env := newErrorEnvelope(code, message, reqID)
-    writeJSON(w, status, env)
-}
-
-// Middleware для генерации request_id
-func RequestIDMiddleware(next http.HandlerFunc) http.HandlerFunc {
-    return func(w http.ResponseWriter, r *http.Request) {
+// RequestIDMiddleware – добавляет ID запроса
+func RequestIDMiddleware(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         reqID := uuid.New().String()
         ctx := context.WithValue(r.Context(), requestIDKey, reqID)
         next.ServeHTTP(w, r.WithContext(ctx))
+    })
+}
+
+// AuthMiddleware – заглушка (используйте настоящий middleware из пакета middleware)
+func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        // Здесь должна быть реальная аутентификация.
+        // Для совместимости с middleware.Auth – просто передаём дальше,
+        // т.к. реальная проверка уже выполнена до вызова обработчика.
+        // Но если используется как замена, то нужно заполнить контекст.
+        // В вашем проекте используйте middleware.Auth, а этот метод можно удалить.
+        next.ServeHTTP(w, r)
     }
 }
 
-func getRequestID(r *http.Request) string {
-    if id, ok := r.Context().Value(requestIDKey).(string); ok {
-        return id
-    }
-    return "unknown"
-}
-
-// Валидационные хелперы (можно вынести в отдельный пакет)
+// Валидация
 func validateRequired(s string) bool {
     return strings.TrimSpace(s) != ""
 }
@@ -79,6 +68,7 @@ func validateLength(s string, min, max int) bool {
     return l >= min && l <= max
 }
 
+// Обработчики
 type NoteHandlers struct {
     repo *repository.NoteRepository
 }
@@ -89,27 +79,34 @@ func NewNoteHandlers(repo *repository.NoteRepository) *NoteHandlers {
 
 // POST /notes
 func (h *NoteHandlers) Create(w http.ResponseWriter, r *http.Request) {
-    var req models.CreateNoteRequest
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        writeError(w, http.StatusBadRequest, "INVALID_JSON", "invalid request body", r)
-        return
-    }
-    if !validateRequired(req.Title) {
-        writeError(w, http.StatusBadRequest, "MISSING_TITLE", "title is required", r)
-        return
-    }
-    if !validateLength(req.Title, 1, 255) {
-        writeError(w, http.StatusBadRequest, "INVALID_TITLE", "title must be 1-255 characters", r)
-        return
-    }
-    if !validateRequired(req.Content) {
-        writeError(w, http.StatusBadRequest, "MISSING_CONTENT", "content is required", r)
+    // Используем ключ из middleware
+    userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
+    if !ok || userID == 0 {
+        response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
         return
     }
 
-    note, err := h.repo.Create(r.Context(), req)
+    var req models.CreateNoteRequest
+    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+        response.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid request body", getRequestID(r))
+        return
+    }
+    if !validateRequired(req.Title) {
+        response.WriteError(w, http.StatusBadRequest, "MISSING_TITLE", "title is required", getRequestID(r))
+        return
+    }
+    if !validateLength(req.Title, 1, 255) {
+        response.WriteError(w, http.StatusBadRequest, "INVALID_TITLE", "title must be 1-255 characters", getRequestID(r))
+        return
+    }
+    if !validateRequired(req.Content) {
+        response.WriteError(w, http.StatusBadRequest, "MISSING_CONTENT", "content is required", getRequestID(r))
+        return
+    }
+
+    note, err := h.repo.Create(r.Context(), req, userID)
     if err != nil {
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to create note", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), getRequestID(r))
         return
     }
     writeJSON(w, http.StatusCreated, note)
@@ -117,27 +114,52 @@ func (h *NoteHandlers) Create(w http.ResponseWriter, r *http.Request) {
 
 // GET /notes/{id}
 func (h *NoteHandlers) GetByID(w http.ResponseWriter, r *http.Request) {
+    userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
+    if !ok || userID == 0 {
+        response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
+        return
+    }
+    role, _ := r.Context().Value(middleware.RoleKey).(string)
+
     idStr := r.PathValue("id")
     id, err := strconv.ParseInt(idStr, 10, 64)
     if err != nil || id <= 0 {
-        writeError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", getRequestID(r))
+        return
+    }
+
+    ownerID, err := h.repo.GetOwnerID(r.Context(), id)
+    if errors.Is(err, sql.ErrNoRows) {
+        response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
+        return
+    }
+    if err != nil {
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to fetch owner", getRequestID(r))
+        return
+    }
+
+    if role != "admin" && userID != ownerID {
+        response.WriteError(w, http.StatusForbidden, "FORBIDDEN", "you are not the owner of this note", getRequestID(r))
         return
     }
 
     note, err := h.repo.GetByID(r.Context(), id)
-    if errors.Is(err, sql.ErrNoRows) {
-        writeError(w, http.StatusNotFound, "NOT_FOUND", "note not found", r)
-        return
-    }
     if err != nil {
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to get note", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to get note", getRequestID(r))
         return
     }
     writeJSON(w, http.StatusOK, note)
 }
 
-// GET /notes?limit=15&cursor=...
+// GET /notes
 func (h *NoteHandlers) List(w http.ResponseWriter, r *http.Request) {
+    userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
+    if !ok || userID == 0 {
+        response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
+        return
+    }
+    role, _ := r.Context().Value(middleware.RoleKey).(string)
+
     limit := 20
     if l := r.URL.Query().Get("limit"); l != "" {
         if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 && parsed <= 100 {
@@ -146,88 +168,137 @@ func (h *NoteHandlers) List(w http.ResponseWriter, r *http.Request) {
     }
     cursor := r.URL.Query().Get("cursor")
 
-    notes, nextCursor, err := h.repo.ListCursor(r.Context(), limit, cursor)
+    var notes []models.Note
+    var nextCursor string
+    var err error
+
+    if role == "admin" {
+        notes, nextCursor, err = h.repo.ListAll(r.Context(), limit, cursor)
+    } else {
+        notes, nextCursor, err = h.repo.ListByUser(r.Context(), userID, limit, cursor)
+    }
+
     if err != nil {
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to list notes", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to list notes", getRequestID(r))
         return
     }
-    resp := models.ListNotesResponse{
-        Items:      notes,
-        NextCursor: nextCursor,
-    }
+    resp := models.ListNotesResponse{Items: notes, NextCursor: nextCursor}
     writeJSON(w, http.StatusOK, resp)
 }
 
-// PUT /notes/{id} – полное обновление
+// PUT /notes/{id}
 func (h *NoteHandlers) Update(w http.ResponseWriter, r *http.Request) {
+    userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
+    if !ok || userID == 0 {
+        response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
+        return
+    }
+    role, _ := r.Context().Value(middleware.RoleKey).(string)
+
     idStr := r.PathValue("id")
     id, err := strconv.ParseInt(idStr, 10, 64)
     if err != nil || id <= 0 {
-        writeError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", getRequestID(r))
+        return
+    }
+
+    ownerID, err := h.repo.GetOwnerID(r.Context(), id)
+    if errors.Is(err, sql.ErrNoRows) {
+        response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
+        return
+    }
+    if err != nil {
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to fetch owner", getRequestID(r))
+        return
+    }
+
+    if role != "admin" && userID != ownerID {
+        response.WriteError(w, http.StatusForbidden, "FORBIDDEN", "you are not the owner of this note", getRequestID(r))
         return
     }
 
     var req models.CreateNoteRequest
     if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        writeError(w, http.StatusBadRequest, "INVALID_JSON", "invalid request body", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid request body", getRequestID(r))
         return
     }
     if !validateRequired(req.Title) {
-        writeError(w, http.StatusBadRequest, "MISSING_TITLE", "title is required", r)
+        response.WriteError(w, http.StatusBadRequest, "MISSING_TITLE", "title is required", getRequestID(r))
         return
     }
     if !validateLength(req.Title, 1, 255) {
-        writeError(w, http.StatusBadRequest, "INVALID_TITLE", "title must be 1-255 characters", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_TITLE", "title must be 1-255 characters", getRequestID(r))
         return
     }
     if !validateRequired(req.Content) {
-        writeError(w, http.StatusBadRequest, "MISSING_CONTENT", "content is required", r)
+        response.WriteError(w, http.StatusBadRequest, "MISSING_CONTENT", "content is required", getRequestID(r))
         return
     }
 
     note, err := h.repo.Update(r.Context(), id, req)
     if err != nil {
         if errors.Is(err, sql.ErrNoRows) {
-            writeError(w, http.StatusNotFound, "NOT_FOUND", "note not found", r)
+            response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
             return
         }
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to update note", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to update note", getRequestID(r))
         return
     }
     writeJSON(w, http.StatusOK, note)
 }
 
-// PATCH /notes/{id} – частичное обновление
+// PATCH /notes/{id}
 func (h *NoteHandlers) Patch(w http.ResponseWriter, r *http.Request) {
+    userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
+    if !ok || userID == 0 {
+        response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
+        return
+    }
+    role, _ := r.Context().Value(middleware.RoleKey).(string)
+
     idStr := r.PathValue("id")
     id, err := strconv.ParseInt(idStr, 10, 64)
     if err != nil || id <= 0 {
-        writeError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", getRequestID(r))
+        return
+    }
+
+    ownerID, err := h.repo.GetOwnerID(r.Context(), id)
+    if errors.Is(err, sql.ErrNoRows) {
+        response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
+        return
+    }
+    if err != nil {
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to fetch owner", getRequestID(r))
+        return
+    }
+
+    if role != "admin" && userID != ownerID {
+        response.WriteError(w, http.StatusForbidden, "FORBIDDEN", "you are not the owner of this note", getRequestID(r))
         return
     }
 
     var req models.UpdateNoteRequest
     if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        writeError(w, http.StatusBadRequest, "INVALID_JSON", "invalid request body", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid request body", getRequestID(r))
         return
     }
-    // Валидация, если поле передано
     if req.Title != nil && !validateLength(*req.Title, 1, 255) {
-        writeError(w, http.StatusBadRequest, "INVALID_TITLE", "title must be 1-255 characters", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_TITLE", "title must be 1-255 characters", getRequestID(r))
         return
     }
     if req.Content != nil && !validateRequired(*req.Content) {
-        writeError(w, http.StatusBadRequest, "INVALID_CONTENT", "content cannot be empty", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_CONTENT", "content cannot be empty", getRequestID(r))
         return
     }
 
     note, err := h.repo.Patch(r.Context(), id, req)
     if err != nil {
         if errors.Is(err, sql.ErrNoRows) {
-            writeError(w, http.StatusNotFound, "NOT_FOUND", "note not found", r)
+            response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
             return
         }
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to patch note", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to patch note", getRequestID(r))
         return
     }
     writeJSON(w, http.StatusOK, note)
@@ -235,20 +306,42 @@ func (h *NoteHandlers) Patch(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /notes/{id}
 func (h *NoteHandlers) Delete(w http.ResponseWriter, r *http.Request) {
+    userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
+    if !ok || userID == 0 {
+        response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
+        return
+    }
+    role, _ := r.Context().Value(middleware.RoleKey).(string)
+
     idStr := r.PathValue("id")
     id, err := strconv.ParseInt(idStr, 10, 64)
     if err != nil || id <= 0 {
-        writeError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", getRequestID(r))
+        return
+    }
+
+    ownerID, err := h.repo.GetOwnerID(r.Context(), id)
+    if errors.Is(err, sql.ErrNoRows) {
+        response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
+        return
+    }
+    if err != nil {
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to fetch owner", getRequestID(r))
+        return
+    }
+
+    if role != "admin" && userID != ownerID {
+        response.WriteError(w, http.StatusForbidden, "FORBIDDEN", "you are not the owner", getRequestID(r))
         return
     }
 
     err = h.repo.Delete(r.Context(), id)
     if err != nil {
         if errors.Is(err, sql.ErrNoRows) {
-            writeError(w, http.StatusNotFound, "NOT_FOUND", "note not found", r)
+            response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
             return
         }
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to delete note", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to delete note", getRequestID(r))
         return
     }
     w.WriteHeader(http.StatusNoContent)
@@ -256,29 +349,39 @@ func (h *NoteHandlers) Delete(w http.ResponseWriter, r *http.Request) {
 
 // GET /notes/{id}/audit
 func (h *NoteHandlers) GetAudit(w http.ResponseWriter, r *http.Request) {
+    userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
+    if !ok || userID == 0 {
+        response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
+        return
+    }
+    role, _ := r.Context().Value(middleware.RoleKey).(string)
+
     idStr := r.PathValue("id")
     id, err := strconv.ParseInt(idStr, 10, 64)
     if err != nil || id <= 0 {
-        writeError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", r)
+        response.WriteError(w, http.StatusBadRequest, "INVALID_ID", "id must be a positive integer", getRequestID(r))
         return
     }
 
-    // Проверяем, существует ли заметка (опционально, но улучшает сообщение об ошибке)
-    _, err = h.repo.GetByID(r.Context(), id)
+    ownerID, err := h.repo.GetOwnerID(r.Context(), id)
     if errors.Is(err, sql.ErrNoRows) {
-        writeError(w, http.StatusNotFound, "NOT_FOUND", "note not found", r)
+        response.WriteError(w, http.StatusNotFound, "NOT_FOUND", "note not found", getRequestID(r))
         return
     }
     if err != nil {
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to check note existence", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to fetch owner", getRequestID(r))
+        return
+    }
+
+    if role != "admin" && userID != ownerID {
+        response.WriteError(w, http.StatusForbidden, "FORBIDDEN", "you are not the owner", getRequestID(r))
         return
     }
 
     entries, err := h.repo.GetAuditByNoteID(r.Context(), id)
     if err != nil {
-        writeError(w, http.StatusInternalServerError, "DB_ERROR", "failed to fetch audit log", r)
+        response.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "failed to fetch audit log", getRequestID(r))
         return
     }
-
     writeJSON(w, http.StatusOK, entries)
 }

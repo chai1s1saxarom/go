@@ -4,13 +4,14 @@ import (
     "log"
     "net/http"
 
+    "notesapi/auth"
     "notesapi/db"
     "notesapi/handlers"
+    "notesapi/middleware"
     "notesapi/repository"
 )
 
 func main() {
-    // DSN (можно вынести в переменные окружения)
     dsn := "123:123@tcp(localhost:3306)/notesdb?parseTime=true&charset=utf8mb4"
 
     database, err := db.Connect(dsn)
@@ -23,20 +24,35 @@ func main() {
         log.Fatal("Failed to init tables:", err)
     }
 
+    // Инициализация JWT с двумя ключами (текущий и предыдущий)
+    keyManager := auth.NewKeyManager(
+        "my-very-secret-key-current",   // текущий ключ
+        "my-very-secret-key-previous",  // предыдущий (можно пустую строку)
+    )
+    refreshStore := auth.NewRefreshStore()
+
     noteRepo := repository.NewNoteRepository(database)
     noteHandlers := handlers.NewNoteHandlers(noteRepo)
+    authMiddleware := middleware.Auth(keyManager)
 
     mux := http.NewServeMux()
-    // REST endpoints
-    mux.HandleFunc("POST /notes", noteHandlers.Create)
-    mux.HandleFunc("GET /notes/{id}", noteHandlers.GetByID)
-    mux.HandleFunc("GET /notes", noteHandlers.List)
-    mux.HandleFunc("PUT /notes/{id}", noteHandlers.Update)   // полное обновление
-    mux.HandleFunc("PATCH /notes/{id}", noteHandlers.Patch)  // частичное
-    mux.HandleFunc("DELETE /notes/{id}", noteHandlers.Delete)
-	mux.HandleFunc("GET /notes/{id}/audit", noteHandlers.GetAudit)
+    // Публичные
+    mux.HandleFunc("POST /auth/login", handlers.LoginHandler(keyManager, refreshStore))
+    mux.HandleFunc("POST /auth/refresh", handlers.RefreshHandler(keyManager, refreshStore))
+
+    // Защищённые
+	mux.HandleFunc("POST /notes", authMiddleware(noteHandlers.Create))
+	mux.HandleFunc("GET /notes/{id}", authMiddleware(noteHandlers.GetByID))
+	mux.HandleFunc("GET /notes", authMiddleware(noteHandlers.List))
+	mux.HandleFunc("PUT /notes/{id}", authMiddleware(noteHandlers.Update))
+	mux.HandleFunc("PATCH /notes/{id}", authMiddleware(noteHandlers.Patch))
+	mux.HandleFunc("DELETE /notes/{id}", authMiddleware(middleware.RequireRole("admin")(noteHandlers.Delete)))
+	mux.HandleFunc("GET /notes/{id}/audit", authMiddleware(noteHandlers.GetAudit))
+
+    // Обёртка для request_id (если не хотите менять сигнатуру middleware)
+    wrappedMux := handlers.RequestIDMiddleware(mux)
     log.Println("Server starting on :8080")
-    if err := http.ListenAndServe(":8080", mux); err != nil {
+    if err := http.ListenAndServe(":8080", wrappedMux); err != nil {
         log.Fatal(err)
     }
 }

@@ -20,13 +20,26 @@ func NewNoteRepository(db *sql.DB) *NoteRepository {
     return &NoteRepository{db: db}
 }
 
-// Create – создаёт заметку и записывает аудит в транзакции
-func (r *NoteRepository) Create(ctx context.Context, req models.CreateNoteRequest) (models.Note, error) {
+// executeInTx – вспомогательный метод для выполнения операций в транзакции
+func (r *NoteRepository) executeInTx(ctx context.Context, fn func(*sql.Tx) error) error {
+    tx, err := r.db.BeginTx(ctx, nil)
+    if err != nil {
+        return err
+    }
+    if err := fn(tx); err != nil {
+        tx.Rollback()
+        return err
+    }
+    return tx.Commit()
+}
+
+// Create – создаёт заметку и записывает аудит в транзакции, теперь с userID
+func (r *NoteRepository) Create(ctx context.Context, req models.CreateNoteRequest, userID int64) (models.Note, error) {
     var note models.Note
     err := r.executeInTx(ctx, func(tx *sql.Tx) error {
         res, err := tx.ExecContext(ctx,
-            "INSERT INTO notes (title, content) VALUES (?, ?)",
-            req.Title, req.Content,
+            "INSERT INTO notes (title, content, user_id) VALUES (?, ?, ?)",
+            req.Title, req.Content, userID,
         )
         if err != nil {
             return err
@@ -36,96 +49,53 @@ func (r *NoteRepository) Create(ctx context.Context, req models.CreateNoteReques
             return err
         }
         row := tx.QueryRowContext(ctx,
-            "SELECT id, title, content, created_at, updated_at FROM notes WHERE id = ?", id,
+            "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id,
         )
-        if err := row.Scan(&note.ID, &note.Title, &note.Content, &note.CreatedAt, &note.UpdatedAt); err != nil {
+        if err := row.Scan(&note.ID, &note.Title, &note.Content, &note.UserID, &note.CreatedAt, &note.UpdatedAt); err != nil {
             return err
         }
         newValJSON, _ := json.Marshal(note)
         _, err = tx.ExecContext(ctx,
-            "INSERT INTO audit_log (entity_type, entity_id, action, new_value) VALUES (?, ?, ?, ?)",
-            "note", note.ID, "CREATE", newValJSON,
+            "INSERT INTO audit_log (entity_type, entity_id, action, new_value, user_id) VALUES (?, ?, ?, ?, ?)",
+            "note", note.ID, "CREATE", newValJSON, fmt.Sprintf("%d", userID),
         )
         return err
     })
     return note, err
 }
 
-// GetByID – возвращает заметку; если нет – возвращает sql.ErrNoRows
+// GetByID возвращает заметку, включая user_id
 func (r *NoteRepository) GetByID(ctx context.Context, id int64) (models.Note, error) {
     var note models.Note
     row := r.db.QueryRowContext(ctx,
-        "SELECT id, title, content, created_at, updated_at FROM notes WHERE id = ?", id,
+        "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id,
     )
-    err := row.Scan(&note.ID, &note.Title, &note.Content, &note.CreatedAt, &note.UpdatedAt)
+    err := row.Scan(&note.ID, &note.Title, &note.Content, &note.UserID, &note.CreatedAt, &note.UpdatedAt)
     if errors.Is(err, sql.ErrNoRows) {
         return note, err
     }
     return note, err
 }
 
-// ListCursor – пагинация с курсором (cursor = "2026-03-03T10:00:00Z|123")
-func (r *NoteRepository) ListCursor(ctx context.Context, limit int, cursor string) ([]models.Note, string, error) {
-    var createdTime time.Time
-    var id int64
-    if cursor != "" {
-        parts := strings.SplitN(cursor, "|", 2)
-        if len(parts) != 2 {
-            return nil, "", errors.New("invalid cursor format")
-        }
-        var err error
-        createdTime, err = time.Parse(time.RFC3339, parts[0])
-        if err != nil {
-            return nil, "", errors.New("invalid cursor timestamp")
-        }
-        _, err = fmt.Sscanf(parts[1], "%d", &id)
-        if err != nil || id <= 0 {
-            return nil, "", errors.New("invalid cursor id")
-        }
+// GetOwnerID возвращает user_id владельца заметки (полезно для проверки прав без загрузки всей заметки)
+func (r *NoteRepository) GetOwnerID(ctx context.Context, noteID int64) (int64, error) {
+    var ownerID int64
+    err := r.db.QueryRowContext(ctx, "SELECT user_id FROM notes WHERE id = ?", noteID).Scan(&ownerID)
+    if errors.Is(err, sql.ErrNoRows) {
+        return 0, err
     }
-
-    query := `
-        SELECT id, title, content, created_at, updated_at
-        FROM notes
-        WHERE (created_at, id) > (?, ?)
-        ORDER BY created_at ASC, id ASC
-        LIMIT ?
-    `
-    rows, err := r.db.QueryContext(ctx, query, createdTime, id, limit+1)
-    if err != nil {
-        return nil, "", err
-    }
-    defer rows.Close()
-
-    var notes []models.Note
-    for rows.Next() {
-        var n models.Note
-        if err := rows.Scan(&n.ID, &n.Title, &n.Content, &n.CreatedAt, &n.UpdatedAt); err != nil {
-            return nil, "", err
-        }
-        notes = append(notes, n)
-    }
-
-    var nextCursor string
-    if len(notes) > limit {
-        last := notes[limit-1]
-        nextCursor = fmt.Sprintf("%s|%d", last.CreatedAt.Format(time.RFC3339), last.ID)
-        notes = notes[:limit]
-    }
-    return notes, nextCursor, nil
+    return ownerID, err
 }
 
-// Update – полностью заменяет заметку (требует все поля), пишет аудит
+// Update – полное обновление, проверка прав делается в хендлере
 func (r *NoteRepository) Update(ctx context.Context, id int64, req models.CreateNoteRequest) (models.Note, error) {
     var updated models.Note
     err := r.executeInTx(ctx, func(tx *sql.Tx) error {
-        // Блокируем строку для чтения старой версии
         var old models.Note
-        row := tx.QueryRowContext(ctx, "SELECT id, title, content, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
-        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.CreatedAt, &old.UpdatedAt); err != nil {
+        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
+        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.CreatedAt, &old.UpdatedAt); err != nil {
             return err
         }
-        // Выполняем UPDATE
         _, err := tx.ExecContext(ctx,
             "UPDATE notes SET title = ?, content = ? WHERE id = ?",
             req.Title, req.Content, id,
@@ -133,9 +103,8 @@ func (r *NoteRepository) Update(ctx context.Context, id int64, req models.Create
         if err != nil {
             return err
         }
-        // Читаем обновлённую запись
-        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, created_at, updated_at FROM notes WHERE id = ?", id)
-        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
+        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id)
+        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.UserID, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
             return err
         }
         oldJSON, _ := json.Marshal(old)
@@ -149,16 +118,15 @@ func (r *NoteRepository) Update(ctx context.Context, id int64, req models.Create
     return updated, err
 }
 
-// Patch – частичное обновление (только переданные поля)
+// Patch – частичное обновление
 func (r *NoteRepository) Patch(ctx context.Context, id int64, req models.UpdateNoteRequest) (models.Note, error) {
     var updated models.Note
     err := r.executeInTx(ctx, func(tx *sql.Tx) error {
         var old models.Note
-        row := tx.QueryRowContext(ctx, "SELECT id, title, content, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
-        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.CreatedAt, &old.UpdatedAt); err != nil {
+        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
+        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.CreatedAt, &old.UpdatedAt); err != nil {
             return err
         }
-        // Динамически строим SET
         updates := []string{}
         args := []interface{}{}
         if req.Title != nil {
@@ -178,8 +146,8 @@ func (r *NoteRepository) Patch(ctx context.Context, id int64, req models.UpdateN
         if _, err := tx.ExecContext(ctx, query, args...); err != nil {
             return err
         }
-        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, created_at, updated_at FROM notes WHERE id = ?", id)
-        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
+        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id)
+        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.UserID, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
             return err
         }
         oldJSON, _ := json.Marshal(old)
@@ -193,12 +161,12 @@ func (r *NoteRepository) Patch(ctx context.Context, id int64, req models.UpdateN
     return updated, err
 }
 
-// Delete – удаляет заметку и пишет аудит
+// Delete – удаление заметки и запись аудита
 func (r *NoteRepository) Delete(ctx context.Context, id int64) error {
     return r.executeInTx(ctx, func(tx *sql.Tx) error {
         var old models.Note
-        row := tx.QueryRowContext(ctx, "SELECT id, title, content, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
-        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.CreatedAt, &old.UpdatedAt); err != nil {
+        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
+        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.CreatedAt, &old.UpdatedAt); err != nil {
             return err
         }
         if _, err := tx.ExecContext(ctx, "DELETE FROM notes WHERE id = ?", id); err != nil {
@@ -213,19 +181,109 @@ func (r *NoteRepository) Delete(ctx context.Context, id int64) error {
     })
 }
 
-// executeInTx – вспомогательный метод для выполнения операций в транзакции
-func (r *NoteRepository) executeInTx(ctx context.Context, fn func(*sql.Tx) error) error {
-    tx, err := r.db.BeginTx(ctx, nil)
+// ListByUser – получить заметки только определённого пользователя (с пагинацией)
+func (r *NoteRepository) ListByUser(ctx context.Context, userID int64, limit int, cursor string) ([]models.Note, string, error) {
+    var createdTime time.Time
+    var id int64
+    if cursor != "" {
+        parts := strings.SplitN(cursor, "|", 2)
+        if len(parts) != 2 {
+            return nil, "", errors.New("invalid cursor format")
+        }
+        var err error
+        createdTime, err = time.Parse(time.RFC3339, parts[0])
+        if err != nil {
+            return nil, "", errors.New("invalid cursor timestamp")
+        }
+        _, err = fmt.Sscanf(parts[1], "%d", &id)
+        if err != nil || id <= 0 {
+            return nil, "", errors.New("invalid cursor id")
+        }
+    }
+
+    query := `
+        SELECT id, title, content, user_id, created_at, updated_at
+        FROM notes
+        WHERE user_id = ? AND (created_at, id) > (?, ?)
+        ORDER BY created_at ASC, id ASC
+        LIMIT ?
+    `
+    rows, err := r.db.QueryContext(ctx, query, userID, createdTime, id, limit+1)
     if err != nil {
-        return err
+        return nil, "", err
     }
-    if err := fn(tx); err != nil {
-        tx.Rollback()
-        return err
+    defer rows.Close()
+
+    var notes []models.Note
+    for rows.Next() {
+        var n models.Note
+        if err := rows.Scan(&n.ID, &n.Title, &n.Content, &n.UserID, &n.CreatedAt, &n.UpdatedAt); err != nil {
+            return nil, "", err
+        }
+        notes = append(notes, n)
     }
-    return tx.Commit()
+
+    var nextCursor string
+    if len(notes) > limit {
+        last := notes[limit-1]
+        nextCursor = fmt.Sprintf("%s|%d", last.CreatedAt.Format(time.RFC3339), last.ID)
+        notes = notes[:limit]
+    }
+    return notes, nextCursor, nil
 }
 
+// ListAll – для администратора (возвращает все заметки с пагинацией)
+func (r *NoteRepository) ListAll(ctx context.Context, limit int, cursor string) ([]models.Note, string, error) {
+    var createdTime time.Time
+    var id int64
+    if cursor != "" {
+        parts := strings.SplitN(cursor, "|", 2)
+        if len(parts) != 2 {
+            return nil, "", errors.New("invalid cursor format")
+        }
+        var err error
+        createdTime, err = time.Parse(time.RFC3339, parts[0])
+        if err != nil {
+            return nil, "", errors.New("invalid cursor timestamp")
+        }
+        _, err = fmt.Sscanf(parts[1], "%d", &id)
+        if err != nil || id <= 0 {
+            return nil, "", errors.New("invalid cursor id")
+        }
+    }
+
+    query := `
+        SELECT id, title, content, user_id, created_at, updated_at
+        FROM notes
+        WHERE (created_at, id) > (?, ?)
+        ORDER BY created_at ASC, id ASC
+        LIMIT ?
+    `
+    rows, err := r.db.QueryContext(ctx, query, createdTime, id, limit+1)
+    if err != nil {
+        return nil, "", err
+    }
+    defer rows.Close()
+
+    var notes []models.Note
+    for rows.Next() {
+        var n models.Note
+        if err := rows.Scan(&n.ID, &n.Title, &n.Content, &n.UserID, &n.CreatedAt, &n.UpdatedAt); err != nil {
+            return nil, "", err
+        }
+        notes = append(notes, n)
+    }
+
+    var nextCursor string
+    if len(notes) > limit {
+        last := notes[limit-1]
+        nextCursor = fmt.Sprintf("%s|%d", last.CreatedAt.Format(time.RFC3339), last.ID)
+        notes = notes[:limit]
+    }
+    return notes, nextCursor, nil
+}
+
+// GetAuditByNoteID возвращает историю изменений для заметки
 func (r *NoteRepository) GetAuditByNoteID(ctx context.Context, noteID int64) ([]models.AuditEntry, error) {
     rows, err := r.db.QueryContext(ctx,
         `SELECT id, entity_type, entity_id, action, 

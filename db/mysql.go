@@ -8,7 +8,6 @@ import (
     _ "github.com/go-sql-driver/mysql"
 )
 
-// Connect устанавливает соединение с БД и выполняет ping
 func Connect(dsn string) (*sql.DB, error) {
     db, err := sql.Open("mysql", dsn)
     if err != nil {
@@ -18,7 +17,6 @@ func Connect(dsn string) (*sql.DB, error) {
     db.SetMaxIdleConns(5)
     db.SetConnMaxLifetime(5 * time.Minute)
 
-    // Пинг БД
     if err := db.Ping(); err != nil {
         return nil, err
     }
@@ -26,24 +24,38 @@ func Connect(dsn string) (*sql.DB, error) {
     return db, nil
 }
 
-// InitTables создаёт необходимые таблицы, если они не существуют
 func InitTables(db *sql.DB) error {
-    // Таблица заметок
+    // 1. Таблица users (должна быть первой из-за внешнего ключа в notes)
+    usersTable := `
+    CREATE TABLE IF NOT EXISTS users (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        username VARCHAR(100) UNIQUE NOT NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        role VARCHAR(50) DEFAULT 'user'
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `
+    if _, err := db.Exec(usersTable); err != nil {
+        return err
+    }
+
+    // 2. Таблица заметок
     notesTable := `
     CREATE TABLE IF NOT EXISTS notes (
         id BIGINT AUTO_INCREMENT PRIMARY KEY,
         title VARCHAR(255) NOT NULL,
         content TEXT NOT NULL,
+        user_id BIGINT NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        INDEX idx_created_at_id (created_at, id)
+        INDEX idx_user_created (user_id, created_at, id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `
     if _, err := db.Exec(notesTable); err != nil {
         return err
     }
 
-    // Таблица аудита
+    // 3. Таблица аудита
     auditTable := `
     CREATE TABLE IF NOT EXISTS audit_log (
         id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -60,6 +72,7 @@ func InitTables(db *sql.DB) error {
     if _, err := db.Exec(auditTable); err != nil {
         return err
     }
+
     log.Println("Tables initialized")
     return nil
 }
