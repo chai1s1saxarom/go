@@ -47,6 +47,9 @@ func main() {
     authMiddleware := middleware.Auth(keyManager)
 
     mux := http.NewServeMux()
+	mux.HandleFunc("GET /reports/slow", handlers.SlowHandler)
+	mux.HandleFunc("GET /dashboard", handlers.DashboardHandler)
+	mux.HandleFunc("GET /dashboard-errgroup", handlers.DashboardErrGroupHandler)
     // Публичные
     mux.HandleFunc("POST /auth/login", handlers.LoginHandler(keyManager, refreshStore))
     mux.HandleFunc("POST /auth/refresh", handlers.RefreshHandler(keyManager, refreshStore))
@@ -63,9 +66,12 @@ func main() {
     // Обёртка для request_id
     wrappedMux := handlers.RequestIDMiddleware(mux)
 
+    // Применяем таймаут ко всему роутеру (2 секунды)
+    timeoutHandler := middleware.TimeoutMiddleware(2 * time.Second)(wrappedMux)
+
     srv := &http.Server{
         Addr:    ":8080",
-        Handler: wrappedMux,
+        Handler: timeoutHandler, // используем обёрнутый handler с таймаутом
     }
 
     // Запуск HTTP-сервера в горутине
