@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package notes;
+
+option go_package = "notesapi/generated";
+
+import "google/protobuf/timestamp.proto";
+
+service NotesService {
+    rpc CreateNote(CreateNoteRequest) returns (Note);
+    rpc GetNote(GetNoteRequest) returns (Note);
+    rpc ListNotes(ListNotesRequest) returns (ListNotesResponse);
+    rpc ListNotesStream(ListNotesRequest) returns (stream Note); // streaming
+}
+
+message CreateNoteRequest {
+    string title = 1;
+    string content = 2;
+}
+
+message GetNoteRequest {
+    int64 id = 1;
+}
+
+message ListNotesRequest {
+    int32 limit = 1;
+    string cursor = 2; // формат "2026-03-03T10:00:00Z|123"
+}
+
+message ListNotesResponse {
+    repeated Note items = 1;
+    string next_cursor = 2;
+}
+
+message Note {
+    int64 id = 1;
+    string title = 2;
+    string content = 3;
+    int64 user_id = 4;
+    int32 word_count = 5;
+    google.protobuf.Timestamp created_at = 6;
+    google.protobuf.Timestamp updated_at = 7;
+}
