@@ -40,17 +40,17 @@ func InitTables(db *sql.DB) error {
 
     // 2. Таблица заметок
     notesTable := `
-    CREATE TABLE IF NOT EXISTS notes (
-        id BIGINT AUTO_INCREMENT PRIMARY KEY,
-        title VARCHAR(255) NOT NULL,
-        content TEXT NOT NULL,
-        user_id BIGINT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        INDEX idx_user_created (user_id, created_at, id),
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-    `
+	CREATE TABLE IF NOT EXISTS notes (
+		id BIGINT AUTO_INCREMENT PRIMARY KEY,
+		title VARCHAR(255) NOT NULL,
+		content TEXT NOT NULL,
+		user_id BIGINT NOT NULL,
+		word_count INT DEFAULT 0,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+		INDEX idx_user_created (user_id, created_at, id)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+	`
     if _, err := db.Exec(notesTable); err != nil {
         return err
     }

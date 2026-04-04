@@ -6,18 +6,29 @@ import (
     "encoding/json"
     "errors"
     "fmt"
+    "log"
     "strings"
     "time"
 
+    "notesapi/indexer"
     "notesapi/models"
 )
 
 type NoteRepository struct {
-    db *sql.DB
+    db      *sql.DB
+    indexer *indexer.Indexer
 }
 
-func NewNoteRepository(db *sql.DB) *NoteRepository {
-    return &NoteRepository{db: db}
+func NewNoteRepository(db *sql.DB, idx *indexer.Indexer) *NoteRepository {
+    return &NoteRepository{db: db, indexer: idx}
+}
+
+// CanEnqueue проверяет, есть ли место в очереди индексатора
+func (r *NoteRepository) CanEnqueue() bool {
+    if r.indexer == nil {
+        return false
+    }
+    return r.indexer.CanEnqueue()
 }
 
 // executeInTx – вспомогательный метод для выполнения операций в транзакции
@@ -33,7 +44,7 @@ func (r *NoteRepository) executeInTx(ctx context.Context, fn func(*sql.Tx) error
     return tx.Commit()
 }
 
-// Create – создаёт заметку и записывает аудит в транзакции, теперь с userID
+// Create – создаёт заметку и записывает аудит, после чего отправляет задачу на индексацию
 func (r *NoteRepository) Create(ctx context.Context, req models.CreateNoteRequest, userID int64) (models.Note, error) {
     var note models.Note
     err := r.executeInTx(ctx, func(tx *sql.Tx) error {
@@ -49,9 +60,9 @@ func (r *NoteRepository) Create(ctx context.Context, req models.CreateNoteReques
             return err
         }
         row := tx.QueryRowContext(ctx,
-            "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id,
+            "SELECT id, title, content, user_id, word_count, created_at, updated_at FROM notes WHERE id = ?", id,
         )
-        if err := row.Scan(&note.ID, &note.Title, &note.Content, &note.UserID, &note.CreatedAt, &note.UpdatedAt); err != nil {
+        if err := row.Scan(&note.ID, &note.Title, &note.Content, &note.UserID, &note.WordCount, &note.CreatedAt, &note.UpdatedAt); err != nil {
             return err
         }
         newValJSON, _ := json.Marshal(note)
@@ -61,23 +72,29 @@ func (r *NoteRepository) Create(ctx context.Context, req models.CreateNoteReques
         )
         return err
     })
+    if err == nil {
+        // Отправляем задачу в очередь индексации (неблокирующе)
+        if !r.indexer.Enqueue(indexer.IndexTask{NoteID: note.ID}) {
+            log.Printf("WARNING: indexer queue full, note %d will not be indexed", note.ID)
+        }
+    }
     return note, err
 }
 
-// GetByID возвращает заметку, включая user_id
+// GetByID возвращает заметку, включая word_count
 func (r *NoteRepository) GetByID(ctx context.Context, id int64) (models.Note, error) {
     var note models.Note
     row := r.db.QueryRowContext(ctx,
-        "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id,
+        "SELECT id, title, content, user_id, word_count, created_at, updated_at FROM notes WHERE id = ?", id,
     )
-    err := row.Scan(&note.ID, &note.Title, &note.Content, &note.UserID, &note.CreatedAt, &note.UpdatedAt)
+    err := row.Scan(&note.ID, &note.Title, &note.Content, &note.UserID, &note.WordCount, &note.CreatedAt, &note.UpdatedAt)
     if errors.Is(err, sql.ErrNoRows) {
         return note, err
     }
     return note, err
 }
 
-// GetOwnerID возвращает user_id владельца заметки (полезно для проверки прав без загрузки всей заметки)
+// GetOwnerID возвращает user_id владельца заметки
 func (r *NoteRepository) GetOwnerID(ctx context.Context, noteID int64) (int64, error) {
     var ownerID int64
     err := r.db.QueryRowContext(ctx, "SELECT user_id FROM notes WHERE id = ?", noteID).Scan(&ownerID)
@@ -87,13 +104,13 @@ func (r *NoteRepository) GetOwnerID(ctx context.Context, noteID int64) (int64, e
     return ownerID, err
 }
 
-// Update – полное обновление, проверка прав делается в хендлере
+// Update – полное обновление заметки, пересчитывает word_count и отправляет задачу на индексацию
 func (r *NoteRepository) Update(ctx context.Context, id int64, req models.CreateNoteRequest) (models.Note, error) {
     var updated models.Note
     err := r.executeInTx(ctx, func(tx *sql.Tx) error {
         var old models.Note
-        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
-        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.CreatedAt, &old.UpdatedAt); err != nil {
+        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, word_count, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
+        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.WordCount, &old.CreatedAt, &old.UpdatedAt); err != nil {
             return err
         }
         _, err := tx.ExecContext(ctx,
@@ -103,8 +120,8 @@ func (r *NoteRepository) Update(ctx context.Context, id int64, req models.Create
         if err != nil {
             return err
         }
-        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id)
-        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.UserID, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
+        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, word_count, created_at, updated_at FROM notes WHERE id = ?", id)
+        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.UserID, &updated.WordCount, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
             return err
         }
         oldJSON, _ := json.Marshal(old)
@@ -115,16 +132,21 @@ func (r *NoteRepository) Update(ctx context.Context, id int64, req models.Create
         )
         return err
     })
+    if err == nil {
+        if !r.indexer.Enqueue(indexer.IndexTask{NoteID: updated.ID}) {
+            log.Printf("WARNING: indexer queue full, note %d will not be indexed", updated.ID)
+        }
+    }
     return updated, err
 }
 
-// Patch – частичное обновление
+// Patch – частичное обновление заметки, пересчитывает word_count и отправляет задачу на индексацию
 func (r *NoteRepository) Patch(ctx context.Context, id int64, req models.UpdateNoteRequest) (models.Note, error) {
     var updated models.Note
     err := r.executeInTx(ctx, func(tx *sql.Tx) error {
         var old models.Note
-        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
-        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.CreatedAt, &old.UpdatedAt); err != nil {
+        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, word_count, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
+        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.WordCount, &old.CreatedAt, &old.UpdatedAt); err != nil {
             return err
         }
         updates := []string{}
@@ -146,8 +168,8 @@ func (r *NoteRepository) Patch(ctx context.Context, id int64, req models.UpdateN
         if _, err := tx.ExecContext(ctx, query, args...); err != nil {
             return err
         }
-        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ?", id)
-        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.UserID, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
+        row2 := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, word_count, created_at, updated_at FROM notes WHERE id = ?", id)
+        if err := row2.Scan(&updated.ID, &updated.Title, &updated.Content, &updated.UserID, &updated.WordCount, &updated.CreatedAt, &updated.UpdatedAt); err != nil {
             return err
         }
         oldJSON, _ := json.Marshal(old)
@@ -158,6 +180,11 @@ func (r *NoteRepository) Patch(ctx context.Context, id int64, req models.UpdateN
         )
         return err
     })
+    if err == nil && updated.ID != 0 {
+        if !r.indexer.Enqueue(indexer.IndexTask{NoteID: updated.ID}) {
+            log.Printf("WARNING: indexer queue full, note %d will not be indexed", updated.ID)
+        }
+    }
     return updated, err
 }
 
@@ -165,8 +192,8 @@ func (r *NoteRepository) Patch(ctx context.Context, id int64, req models.UpdateN
 func (r *NoteRepository) Delete(ctx context.Context, id int64) error {
     return r.executeInTx(ctx, func(tx *sql.Tx) error {
         var old models.Note
-        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
-        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.CreatedAt, &old.UpdatedAt); err != nil {
+        row := tx.QueryRowContext(ctx, "SELECT id, title, content, user_id, word_count, created_at, updated_at FROM notes WHERE id = ? FOR UPDATE", id)
+        if err := row.Scan(&old.ID, &old.Title, &old.Content, &old.UserID, &old.WordCount, &old.CreatedAt, &old.UpdatedAt); err != nil {
             return err
         }
         if _, err := tx.ExecContext(ctx, "DELETE FROM notes WHERE id = ?", id); err != nil {
@@ -181,7 +208,7 @@ func (r *NoteRepository) Delete(ctx context.Context, id int64) error {
     })
 }
 
-// ListByUser – получить заметки только определённого пользователя (с пагинацией)
+// ListByUser – получить заметки определённого пользователя с пагинацией
 func (r *NoteRepository) ListByUser(ctx context.Context, userID int64, limit int, cursor string) ([]models.Note, string, error) {
     var createdTime time.Time
     var id int64
@@ -202,7 +229,7 @@ func (r *NoteRepository) ListByUser(ctx context.Context, userID int64, limit int
     }
 
     query := `
-        SELECT id, title, content, user_id, created_at, updated_at
+        SELECT id, title, content, user_id, word_count, created_at, updated_at
         FROM notes
         WHERE user_id = ? AND (created_at, id) > (?, ?)
         ORDER BY created_at ASC, id ASC
@@ -217,7 +244,7 @@ func (r *NoteRepository) ListByUser(ctx context.Context, userID int64, limit int
     var notes []models.Note
     for rows.Next() {
         var n models.Note
-        if err := rows.Scan(&n.ID, &n.Title, &n.Content, &n.UserID, &n.CreatedAt, &n.UpdatedAt); err != nil {
+        if err := rows.Scan(&n.ID, &n.Title, &n.Content, &n.UserID, &n.WordCount, &n.CreatedAt, &n.UpdatedAt); err != nil {
             return nil, "", err
         }
         notes = append(notes, n)
@@ -253,7 +280,7 @@ func (r *NoteRepository) ListAll(ctx context.Context, limit int, cursor string) 
     }
 
     query := `
-        SELECT id, title, content, user_id, created_at, updated_at
+        SELECT id, title, content, user_id, word_count, created_at, updated_at
         FROM notes
         WHERE (created_at, id) > (?, ?)
         ORDER BY created_at ASC, id ASC
@@ -268,7 +295,7 @@ func (r *NoteRepository) ListAll(ctx context.Context, limit int, cursor string) 
     var notes []models.Note
     for rows.Next() {
         var n models.Note
-        if err := rows.Scan(&n.ID, &n.Title, &n.Content, &n.UserID, &n.CreatedAt, &n.UpdatedAt); err != nil {
+        if err := rows.Scan(&n.ID, &n.Title, &n.Content, &n.UserID, &n.WordCount, &n.CreatedAt, &n.UpdatedAt); err != nil {
             return nil, "", err
         }
         notes = append(notes, n)

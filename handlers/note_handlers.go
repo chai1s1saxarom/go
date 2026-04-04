@@ -14,14 +14,13 @@ import (
     "notesapi/models"
     "notesapi/repository"
     "notesapi/response"
-    "notesapi/middleware" // добавлен импорт
+    "notesapi/middleware"
 )
 
-// Контекстные ключи для request_id (локальный, не экспортируется)
+// Контекстные ключи для request_id
 type contextKey string
 const requestIDKey contextKey = "request_id"
 
-// Вспомогательные функции
 func getRequestID(r *http.Request) string {
     if id, ok := r.Context().Value(requestIDKey).(string); ok {
         return id
@@ -49,16 +48,10 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 // AuthMiddleware – заглушка (используйте настоящий middleware из пакета middleware)
 func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
     return func(w http.ResponseWriter, r *http.Request) {
-        // Здесь должна быть реальная аутентификация.
-        // Для совместимости с middleware.Auth – просто передаём дальше,
-        // т.к. реальная проверка уже выполнена до вызова обработчика.
-        // Но если используется как замена, то нужно заполнить контекст.
-        // В вашем проекте используйте middleware.Auth, а этот метод можно удалить.
         next.ServeHTTP(w, r)
     }
 }
 
-// Валидация
 func validateRequired(s string) bool {
     return strings.TrimSpace(s) != ""
 }
@@ -68,7 +61,6 @@ func validateLength(s string, min, max int) bool {
     return l >= min && l <= max
 }
 
-// Обработчики
 type NoteHandlers struct {
     repo *repository.NoteRepository
 }
@@ -79,7 +71,6 @@ func NewNoteHandlers(repo *repository.NoteRepository) *NoteHandlers {
 
 // POST /notes
 func (h *NoteHandlers) Create(w http.ResponseWriter, r *http.Request) {
-    // Используем ключ из middleware
     userID, ok := r.Context().Value(middleware.UserIDKey).(int64)
     if !ok || userID == 0 {
         response.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated", getRequestID(r))
@@ -101,6 +92,12 @@ func (h *NoteHandlers) Create(w http.ResponseWriter, r *http.Request) {
     }
     if !validateRequired(req.Content) {
         response.WriteError(w, http.StatusBadRequest, "MISSING_CONTENT", "content is required", getRequestID(r))
+        return
+    }
+
+    // Проверка: есть ли место в очереди индексатора
+    if !h.repo.CanEnqueue() {
+        response.WriteError(w, http.StatusServiceUnavailable, "QUEUE_FULL", "indexer queue is full, try later", getRequestID(r))
         return
     }
 
